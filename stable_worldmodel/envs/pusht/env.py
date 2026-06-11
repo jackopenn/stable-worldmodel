@@ -16,6 +16,18 @@ DEFAULT_VARIATIONS = (
     'block.start_position',
     'block.angle',
 )
+SHAPE_ROTATION_PERIODS = {
+    'o': 0.0,
+    'L': 2 * np.pi,
+    'T': 2 * np.pi,
+    'Z': np.pi,
+    'square': np.pi / 2,
+    'I': np.pi,
+    'small_tee': 2 * np.pi,
+    '+': np.pi / 2,
+}
+POSITION_THRESHOLD = 20
+ANGLE_THRESHOLD = np.pi / 9
 
 
 class PushT(gym.Env):
@@ -278,7 +290,7 @@ class PushT(gym.Env):
 
         ### generate goal
         self._set_state(goal_state)
-        self._set_goal_state(goal_state)
+        self._set_goal_state(goal_state, sync_goal_pose=False)
         self._goal = self.render()
 
         # restore original pos
@@ -338,19 +350,49 @@ class PushT(gym.Env):
         info = self._get_info()
 
         # compute reward and termination
-        terminated, distance = self.eval_state(self.goal_state, state)
+        terminated, distance = self.eval_state(self.goal_pose, state)
         reward = -distance  # the closer the better
 
         truncated = False
         return observation, reward, terminated, truncated, info
 
+    def _block_pose_from_state(self, state):
+        state = np.asarray(state, dtype=np.float64)
+        if state.shape[-1] < 5:
+            raise ValueError('PushT state must contain at least 5 values.')
+        return state[2:5]
+
+    def _target_block_pose(self, target):
+        target = np.asarray(target, dtype=np.float64)
+        if target.shape[-1] == 3:
+            return target
+        return self._block_pose_from_state(target)
+
+    def _block_shape_name(self):
+        shape_idx = int(self.variation_space['block']['shape'].value)
+        return self.shapes[shape_idx]
+
+    def _symmetric_angle_diff(self, target_angle, cur_angle):
+        period = SHAPE_ROTATION_PERIODS.get(
+            self._block_shape_name(), 2 * np.pi
+        )
+        if period <= 0:
+            return 0.0
+        delta = float(target_angle - cur_angle)
+        return abs((delta + period / 2) % period - period / 2)
+
     def eval_state(self, goal_state, cur_state):
-        # success if position difference is < 20, and angle difference < np.pi/9
-        pos_diff = np.linalg.norm(goal_state[:4] - cur_state[:4])
-        angle_diff = np.abs(goal_state[4] - cur_state[4])
-        angle_diff = np.minimum(angle_diff, 2 * np.pi - angle_diff)
-        success = pos_diff < 20 and angle_diff < np.pi / 9
-        state_dist = np.linalg.norm(goal_state - cur_state)
+        # success if block position difference is < 20, and angle difference < np.pi/9
+        goal_pose = self._target_block_pose(goal_state)
+        cur_pose = self._block_pose_from_state(cur_state)
+        pos_diff = np.linalg.norm(goal_pose[:2] - cur_pose[:2])
+        angle_diff = self._symmetric_angle_diff(goal_pose[2], cur_pose[2])
+        success = (
+            pos_diff < POSITION_THRESHOLD and angle_diff < ANGLE_THRESHOLD
+        )
+        state_dist = np.linalg.norm(
+            np.array([*(goal_pose[:2] - cur_pose[:2]), angle_diff])
+        )
 
         return success, state_dist
 
@@ -526,8 +568,13 @@ class PushT(gym.Env):
         # Run physics to take effect
         self.space.step(self.dt)
 
-    def _set_goal_state(self, goal_state):
-        self.goal_state = goal_state
+    def _set_goal_pose(self, goal_pose):
+        self.goal_pose = np.asarray(goal_pose, dtype=np.float64)
+
+    def _set_goal_state(self, goal_state, sync_goal_pose=True):
+        self.goal_state = np.asarray(goal_state, dtype=np.float64)
+        if sync_goal_pose:
+            self._set_goal_pose(self._block_pose_from_state(self.goal_state))
 
     def _setup(self):
         ## create the space with physics
